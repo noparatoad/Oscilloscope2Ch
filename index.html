@@ -3,14 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Dual-Channel Web Oscilloscope</title>
+    <title>Pro Web Oscilloscope (2-CH + Metering)</title>
     <style>
         :root {
             --bg-color: #121212;
             --panel-color: #1e1e1e;
             --text-color: #e0e0e0;
-            --ch1-color: #00ff66; /* สีเขียวสำหรับ CH1 */
-            --ch2-color: #00ccff; /* สีฟ้าสำหรับ CH2 */
+            --ch1-color: #00ff66;
+            --ch2-color: #00ccff;
         }
         body {
             margin: 0;
@@ -50,20 +50,11 @@
         .axis-label {
             position: absolute;
             font-size: 0.7rem;
-            color: rgba(255, 255, 255, 0.5);
+            color: rgba(255, 255, 255, 0.4);
             pointer-events: none;
         }
-        .y-label { top: 5px; left: 5px; }
-        .x-label { bottom: 5px; right: 5px; }
-        .ch-indicator {
-            position: absolute;
-            top: 5px;
-            right: 10px;
-            font-size: 0.75rem;
-            font-weight: bold;
-            display: flex;
-            gap: 10px;
-        }
+        .y-label { top: 5px; left: 8px; }
+        .x-label { bottom: 5px; right: 8px; }
 
         .controls {
             width: 100%;
@@ -101,7 +92,6 @@
         #btnClear { background-color: #6c757d; }
         #btnExport { background-color: #17a2b8; }
         
-        /* ปุ่มเปิด/ปิด Channel */
         .ch-toggle {
             display: flex;
             gap: 10px;
@@ -120,6 +110,7 @@
             text-align: center;
             cursor: pointer;
             user-select: none;
+            font-size: 0.85rem;
         }
         .ch-btn.ch1.on { border-color: var(--ch1-color); color: var(--ch1-color); background: rgba(0, 255, 102, 0.1); }
         .ch-btn.ch2.on { border-color: var(--ch2-color); color: var(--ch2-color); background: rgba(0, 204, 255, 0.1); }
@@ -160,20 +151,15 @@
 </head>
 <body>
 
-    <h2>2-CH Web Oscilloscope</h2>
+    <h2>Pro Web Oscilloscope</h2>
 
     <div class="screen-container">
         <canvas id="oscCanvas" width="800" height="600"></canvas>
         <div class="axis-label y-label">Amplitude</div>
         <div class="axis-label x-label">Time</div>
-        <div class="ch-indicator">
-            <span style="color: var(--ch1-color);">■ CH1 (L)</span>
-            <span style="color: var(--ch2-color);">■ CH2 (R)</span>
-        </div>
     </div>
 
     <div class="controls">
-        <!-- สวิตช์เปิด-ปิด Channel -->
         <div class="ch-toggle">
             <div id="toggleCh1" class="ch-btn ch1 on">CH 1 (ซ้าย): เปิด</div>
             <div id="toggleCh2" class="ch-btn ch2 on">CH 2 (ขวา): เปิด</div>
@@ -237,10 +223,12 @@
         let currentLiveTrace1 = [];
         let currentLiveTrace2 = [];
         
-        // สีสำหรับกราฟที่นำมาซ้อน (จับคู่สีสำหรับ CH1 และ CH2)
+        // ตัวแปรเก็บค่าที่วัดได้ล่าสุด
+        let metrics1 = { freq: 0, db: -Infinity, peak: 0 };
+        let metrics2 = { freq: 0, db: -Infinity, peak: 0 };
+
         const traceColors = ['#ff3366', '#ffcc00', '#cc33ff', '#ff9933', '#ffffff', '#ff66b2'];
 
-        // สลับการเปิด/ปิด Channel
         toggleCh1.addEventListener('click', () => {
             showCh1 = !showCh1;
             toggleCh1.classList.toggle('on', showCh1);
@@ -254,6 +242,52 @@
             toggleCh2.textContent = `CH 2 (ขวา): ${showCh2 ? 'เปิด' : 'ปิด'}`;
             if (!isRunning) redrawStatic();
         });
+
+        // ฟังก์ชันคำนวณความถี่ (Hz) และความดัง (dBFS, Peak%)
+        function calculateMetrics(dataArray, sampleRate) {
+            let sumSquares = 0;
+            let maxPeak = 0;
+            
+            for (let i = 0; i < dataArray.length; i++) {
+                let norm = (dataArray[i] - 128) / 128.0; // แปลงเป็น -1.0 ถึง 1.0
+                sumSquares += norm * norm;
+                if (Math.abs(norm) > maxPeak) maxPeak = Math.abs(norm);
+            }
+            
+            let rms = Math.sqrt(sumSquares / dataArray.length);
+            let db = rms > 0.001 ? 20 * Math.log10(rms) : -Infinity;
+            let peakPercent = Math.min(100, Math.round(maxPeak * 100));
+
+            // คำนวณความถี่ด้วยวิธี Zero-crossing (พร้อม Hysteresis ป้องกันสัญญาณรบกวน)
+            let crossings = [];
+            let isPositive = false;
+            const threshold = 132; // ต้องเกิน 132 ถึงนับเป็นบวก (กัน Noise ช่วงเงียบ)
+            
+            if (maxPeak > 0.03) { // คำนวณความถี่เฉพาะเมื่อมีเสียงดังพอประมาณ
+                for (let i = 1; i < dataArray.length; i++) {
+                    if (!isPositive && dataArray[i] >= threshold) {
+                        isPositive = true;
+                        // หาจุดตัดแบบละเอียด (Linear Interpolation)
+                        let frac = (threshold - dataArray[i-1]) / (dataArray[i] - dataArray[i-1]);
+                        crossings.push(i - 1 + frac);
+                    } else if (isPositive && dataArray[i] < 124) {
+                        isPositive = false;
+                    }
+                }
+            }
+
+            let freq = 0;
+            if (crossings.length > 1) {
+                let totalDistance = crossings[crossings.length - 1] - crossings[0];
+                let avgPeriod = totalDistance / (crossings.length - 1);
+                freq = sampleRate / avgPeriod;
+            }
+
+            // กรองค่าความถี่ที่ผิดปกติออกไป (ช่วงเสียงที่ได้ยิน 20Hz - 20kHz)
+            if (freq < 20 || freq > 20000) freq = 0;
+
+            return { freq: Math.round(freq), db: db, peak: peakPercent };
+        }
 
         function drawGrid() {
             ctx.fillStyle = '#001100';
@@ -278,12 +312,44 @@
             ctx.beginPath(); ctx.moveTo(canvas.width / 2, 0); ctx.lineTo(canvas.width / 2, canvas.height); ctx.stroke();
         }
 
+        // วาดค่าความถี่และความดังลงบนมุมขวาบนของจอ Canvas
+        function drawMetricsOverlay() {
+            ctx.save();
+            ctx.font = 'bold 16px "Courier New", Courier, monospace';
+            ctx.textAlign = 'right';
+
+            let yPos = 25;
+
+            if (showCh1) {
+                // พื้นหลังโปร่งแสงให้อ่านง่าย
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+                ctx.fillRect(canvas.width - 360, yPos - 18, 350, 24);
+
+                ctx.fillStyle = '#00ff66';
+                let freqStr = metrics1.freq > 0 ? `${metrics1.freq} Hz` : '--- Hz';
+                let dbStr = metrics1.db > -100 ? `${metrics1.db.toFixed(1)} dB` : '-∞ dB';
+                ctx.fillText(`CH1: ${freqStr.padStart(8, ' ')} | ${dbStr.padStart(8, ' ')} (${metrics1.peak}%)`, canvas.width - 15, yPos);
+                yPos += 28;
+            }
+
+            if (showCh2) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+                ctx.fillRect(canvas.width - 360, yPos - 18, 350, 24);
+
+                ctx.fillStyle = '#00ccff';
+                let freqStr = metrics2.freq > 0 ? `${metrics2.freq} Hz` : '--- Hz';
+                let dbStr = metrics2.db > -100 ? `${metrics2.db.toFixed(1)} dB` : '-∞ dB';
+                ctx.fillText(`CH2: ${freqStr.padStart(8, ' ')} | ${dbStr.padStart(8, ' ')} (${metrics2.peak}%)`, canvas.width - 15, yPos);
+            }
+            ctx.restore();
+        }
+
         function drawWave(data, color, lineWidth = 2, isDashed = false) {
             if (!data || data.length === 0) return;
 
             ctx.lineWidth = lineWidth;
             ctx.strokeStyle = color;
-            ctx.setLineDash(isDashed ? [5, 5] : []); // เส้นประสำหรับ CH2 ที่ถูกบันทึก
+            ctx.setLineDash(isDashed ? [6, 6] : []);
             ctx.beginPath();
 
             const sliceWidth = canvas.width / (data.length - 1);
@@ -296,7 +362,7 @@
                 x += sliceWidth;
             }
             ctx.stroke();
-            ctx.setLineDash([]); // รีเซ็ตเส้นประ
+            ctx.setLineDash([]);
         }
 
         function findTriggerIndex(data) {
@@ -326,8 +392,11 @@
             });
             if (showCh1) drawWave(currentLiveTrace1, '#00ff66', 3);
             if (showCh2) drawWave(currentLiveTrace2, '#00ccff', 3);
+            
+            drawMetricsOverlay();
         }
 
+        let frameCount = 0;
         function animate() {
             if (!isRunning) return;
             animationId = requestAnimationFrame(animate);
@@ -335,11 +404,17 @@
             analyser1.getByteTimeDomainData(dataArray1);
             analyser2.getByteTimeDomainData(dataArray2);
 
+            // อัปเดตตัวเลขความถี่และความดังทุกๆ 3 เฟรม เพื่อไม่ให้ตัวเลขวิ่งเร็วเกินจนอ่านไม่ทัน
+            if (frameCount % 3 === 0 && audioCtx) {
+                if (showCh1) metrics1 = calculateMetrics(dataArray1, audioCtx.sampleRate);
+                if (showCh2) metrics2 = calculateMetrics(dataArray2, audioCtx.sampleRate);
+            }
+            frameCount++;
+
             const gain = parseFloat(gainSlider.value);
             const zoom = parseInt(timeSlider.value);
             const pointsToDraw = Math.floor((bufferLength / 2) / zoom);
 
-            // ใช้ CH1 เป็นตัวจับ Trigger หลัก (ถ้าปิด CH1 ให้ใช้ CH2 แทน)
             const triggerSource = showCh1 ? dataArray1 : dataArray2;
             const triggerIndex = findTriggerIndex(triggerSource);
 
@@ -361,7 +436,6 @@
                 btnCapture.disabled = true;
             } else {
                 try {
-                    // ขอสิทธิ์เข้าถึงไมโครโฟนแบบ 2 Channel (Stereo)
                     const stream = await navigator.mediaDevices.getUserMedia({ 
                         audio: { 
                             channelCount: { ideal: 2 },
@@ -373,19 +447,16 @@
                     
                     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
                     microphone = audioCtx.createMediaStreamSource(stream);
-                    
-                    // สร้างตัวแยกสัญญาณ ซ้าย(0) - ขวา(1)
                     splitter = audioCtx.createChannelSplitter(2);
                     
                     analyser1 = audioCtx.createAnalyser();
                     analyser2 = audioCtx.createAnalyser();
-                    analyser1.fftSize = 2048;
-                    analyser2.fftSize = 2048;
+                    analyser1.fftSize = 4096; // เพิ่มความละเอียดเพื่อวัดความถี่ต่ำได้ดีขึ้น
+                    analyser2.fftSize = 4096;
 
-                    // เชื่อมต่อสายสัญญาณ
                     microphone.connect(splitter);
-                    splitter.connect(analyser1, 0); // Channel 1 (Left)
-                    splitter.connect(analyser2, 1); // Channel 2 (Right)
+                    splitter.connect(analyser1, 0);
+                    splitter.connect(analyser2, 1);
                     
                     bufferLength = analyser1.frequencyBinCount;
                     dataArray1 = new Uint8Array(bufferLength);
@@ -408,10 +479,20 @@
             const captureGroup = Math.floor(savedTraces.length / 2) + 1;
 
             if (showCh1 && currentLiveTrace1.length > 0) {
-                savedTraces.push({ id: `CH1 #${captureGroup}`, ch: 1, data: [...currentLiveTrace1], color: color });
+                savedTraces.push({ 
+                    id: `CH1 #${captureGroup} (${metrics1.freq}Hz)`, 
+                    ch: 1, 
+                    data: [...currentLiveTrace1], 
+                    color: color 
+                });
             }
             if (showCh2 && currentLiveTrace2.length > 0) {
-                savedTraces.push({ id: `CH2 #${captureGroup}`, ch: 2, data: [...currentLiveTrace2], color: color });
+                savedTraces.push({ 
+                    id: `CH2 #${captureGroup} (${metrics2.freq}Hz)`, 
+                    ch: 2, 
+                    data: [...currentLiveTrace2], 
+                    color: color 
+                });
             }
 
             updateTracesUI();
@@ -435,7 +516,6 @@
                 const badge = document.createElement('div');
                 badge.className = 'trace-badge';
                 badge.style.backgroundColor = trace.color;
-                // ถ้าเป็น CH2 ให้มีขอบประเพื่อให้รู้ว่าเป็นเส้นประบนกราฟ
                 if (trace.ch === 2) badge.style.border = '2px dashed #000';
                 badge.textContent = trace.id;
                 tracesList.appendChild(badge);
@@ -445,12 +525,13 @@
         btnExport.addEventListener('click', () => {
             const dataURL = canvas.toDataURL('image/png');
             const link = document.createElement('a');
-            link.download = `oscilloscope-2ch-${new Date().getTime()}.png`;
+            link.download = `oscilloscope-pro-${new Date().getTime()}.png`;
             link.href = dataURL;
             link.click();
         });
 
         drawGrid();
+        drawMetricsOverlay();
     </script>
 </body>
 </html>
